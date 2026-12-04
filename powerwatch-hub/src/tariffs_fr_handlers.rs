@@ -26,18 +26,20 @@ struct TariffPropagationResult {
 }
 
 async fn remote_tariffs(client:&Client,node:&NodeConfig,token:Option<&str>)
- ->Result<powerwatch_core::tariffs_fr::TariffConfig,String> {
+ ->Result<(powerwatch_core::tariffs_fr::TariffConfig,bool),String> {
     let mut request=client.get(format!("{}/api/tariffs-fr",node.url));
     if let Some(token)=token.filter(|value|!value.trim().is_empty()) {request=request.bearer_auth(token);}
     let mut response=request.timeout(Duration::from_secs(8)).send().await.map_err(|_|"connexion impossible".to_string())?;
     if !response.status().is_success(){return Err(format!("HTTP {}",response.status()));}
     if response.content_length().is_some_and(|length|length>1_000_000){return Err("configuration trop grande".into());}
+    let supports_dated_offpeak=response.headers()
+        .get(powerwatch_core::tariffs_fr::DATED_OFFPEAK_HEADER).is_some_and(|v|v=="1");
     let mut body=Vec::new();
     while let Some(chunk)=response.chunk().await.map_err(|_|"lecture impossible".to_string())? {
         if body.len()+chunk.len()>1_000_000{return Err("configuration trop grande".into());}
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_|"configuration invalide".to_string())
+    serde_json::from_slice(&body).map(|config|(config,supports_dated_offpeak)).map_err(|_|"configuration invalide".to_string())
 }
 
 async fn hub_tariff_propagate(State(state):State<AppState>,Json(request):Json<TariffPropagationRequest>)
@@ -55,7 +57,7 @@ async fn hub_tariff_propagate(State(state):State<AppState>,Json(request):Json<Ta
             return Err((StatusCode::BAD_REQUEST,"destination invalide".into()));
         }
     }
-    let source_config=remote_tariffs(&state.client,source,source.api_token.as_deref())
+    let (source_config,_)=remote_tariffs(&state.client,source,source.api_token.as_deref())
         .await.map_err(|error|(StatusCode::BAD_GATEWAY,format!("source : {error}")))?;
     if !source_config.enabled || source_config.contracts.is_empty() {
         return Err((StatusCode::BAD_REQUEST,"la source n'a aucun tarif actif".into()));
@@ -64,13 +66,17 @@ async fn hub_tariff_propagate(State(state):State<AppState>,Json(request):Json<Ta
     if site_ids.len()!=1 {
         return Err((StatusCode::BAD_REQUEST,"la source doit avoir un seul site tarifaire".into()));
     }
+    let has_dated_offpeak=source_config.contracts.iter().any(|contract|!contract.offpeak_changes.is_empty());
     let mut updated=Vec::new();
     let mut failed=Vec::new();
     for id in &request.target_ids {
         let node=nodes.iter().find(|node|&node.id==id).expect("validated node");
         let token=node.tariff_token.as_deref();
         let result=async {
-            let current=remote_tariffs(&state.client,node,token).await?;
+            let (current,supports_dated_offpeak)=remote_tariffs(&state.client,node,token).await?;
+            if has_dated_offpeak && !supports_dated_offpeak {
+                return Err("mettez à jour PowerWatch sur cette destination pour copier les horaires datés".into());
+            }
             let mut copy:TariffConfig=source_config.clone();
             copy.revision=current.revision;
             copy.sites=vec![TariffSite{id:"local".into(),name:"Local".into(),nodes:vec![]}];

@@ -19,6 +19,10 @@
   const labels={base:"Base",hp:"HP",hc:"HC",blue_hp:"Bleu HP",blue_hc:"Bleu HC",white_hp:"Blanc HP",white_hc:"Blanc HC",red_hp:"Rouge HP",red_hc:"Rouge HC"};
   const toDate=d=>d?String(d).slice(0,10):"";
   const todayParis=()=>new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Paris",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+  const offpeakWindowsText=windows=>windows.map(w=>w.from+"-"+w.to).join(";");
+  const changesFor=contract=>[...(contract.offpeak_changes||[])].sort((a,b)=>a.from.localeCompare(b.from));
+  const offpeakForDate=(contract,date)=>changesFor(contract).findLast(change=>change.from<=date)?.windows??contract.offpeak;
+  let offpeakDraft={contract:null,date:"",hours:""},offpeakBusy=false;
   const id=()=>"t-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,7);
   let editorStatus="";
   const editorMsg=m=>{editorStatus=m;const el=document.getElementById("tf-status");if(el)el.textContent=m;};
@@ -235,7 +239,7 @@ function bindMarket(){
         else {if(start<contract.starts_on)contract.starts_on=start;if(offpeak.length)contract.offpeak=offpeak;}
       }else{
         if(previous){
-          if(dedicated&&previous.revisions.some(r=>Object.keys(r.eur_kwh||{}).length)){
+          if(dedicated&&(previous.revisions.some(r=>Object.keys(r.eur_kwh||{}).length)||previous.offpeak_changes?.length)){
             if(start<=previous.starts_on)throw Error(tr("Le nouveau contrat doit commencer après l’ancien contrat.","The new contract must start after the previous contract."));
             const end=new Date(start+"T00:00:00Z");end.setUTCDate(end.getUTCDate()-1);
             next.contracts.find(c=>c.id===previous.id).ends_on=end.toISOString().slice(0,10);
@@ -358,7 +362,7 @@ function bindMarket(){
     ${field("starts_on",tr("Début du contrat (si connu)","Contract start (if known)"),"date",`max="${todayParis()}"`)}</div>
     <h3>${tr("2. Mes prix TTC","2. My VAT-inclusive rates")}</h3><div class="tf-grid">
     ${(fields[manualDraft.option]||[]).map(key=>field(key,(labels[key]||key)+" (€/kWh)","number",'required min="0" max="10" step="0.0001"')).join("")}
-    ${["hphc","custom"].includes(manualDraft.option)?field("offpeak",tr("Horaires HC du compteur","Meter off-peak hours"),"text",'required placeholder="22:30-06:30;13:00-15:00"'):""}
+    ${["hphc","custom"].includes(manualDraft.option)?field("offpeak",tr("Horaires HC initiaux du compteur","Initial meter off-peak hours"),"text",'required placeholder="22:30-06:30;13:00-15:00"'):""}
     ${field("subscription_monthly",tr("Abonnement mensuel TTC (€), facultatif","Monthly standing charge (€), optional"),"number",'min="0" max="8333" step="any"')}</div>
     ${manualDraft.option==="tempo"?`<p class="tf-help">${tr("Les couleurs Tempo confirmées se gèrent dans Historique des tarifs. Une journée sans couleur confirmée reste sans coût.","Confirmed Tempo colors are managed in Rate history. Days without a confirmed color remain unpriced.")}</p>`:""}
     <p class="tf-help">${tr("Les horaires HC sont ceux de votre facture ou du compteur. L’abonnement reste exclu de la courbe de coût des kWh.","Use the off-peak hours on your bill or meter. Standing charges are excluded from the energy cost curve.")}</p>
@@ -367,6 +371,55 @@ function bindMarket(){
     <div class="tf-row"><label class="tf-inline"><input id="tf-subscription" type="checkbox" ${conf.include_subscription?"checked":""}>${tr("Inclure l’abonnement dans les compteurs de coût","Include standing charge in cost counters")}</label></div>
     <p id="tf-manual-status" class="tf-feedback" role="status">${esc(manualError)}</p>
     <div class="tf-row"><button type="button" id="tf-manual-save">${tr("Enregistrer","Save")}</button><button type="button" id="tf-manual-identity">${tr("Enregistrer sans modifier les prix","Save without changing rates")}</button></div></form>`;
+  }
+  function pageOffpeakForm(contract){
+    if(!contract||!["hphc","custom"].includes(contract.option))return "";
+    if(offpeakDraft.contract!==contract.id)offpeakDraft={contract:contract.id,date:"",hours:""};
+    const changes=changesFor(contract).filter(change=>!contract.ends_on||change.from<=contract.ends_on);
+    return `<section class="tf-section" aria-labelledby="tf-offpeak-heading">
+    <h3 id="tf-offpeak-heading">${tr("Changements d’heures creuses","Off-peak schedule changes")}</h3>
+    <p class="tf-help">${tr("Ajoutez toutes les plages indiquées par votre fournisseur à leur date d’effet. Elles remplacent les plages précédentes à partir de cette date (heure de Paris), sans modifier les prix ni les dates antérieures. Pour une alternance été/hiver, renseignez chaque date de bascule connue.","Enter all windows supplied by your provider and their effective date. They replace the previous windows from that date (Paris time), without changing rates or earlier dates. For summer/winter schedules, enter each known switch date.")}</p>
+    ${changes.length?`<ul>${changes.map(change=>`<li>${esc(change.from)} : ${esc(offpeakWindowsText(change.windows))} <button type="button" aria-label="${tr("Modifier les horaires du","Edit schedule from")} ${esc(change.from)}" data-edit-offpeak="${esc(change.from)}">${tr("Modifier","Edit")}</button> <button type="button" aria-label="${tr("Supprimer les horaires du","Delete schedule from")} ${esc(change.from)}" data-delete-offpeak="${esc(change.from)}">${tr("Supprimer","Delete")}</button></li>`).join("")}</ul>`:""}
+    <form id="tf-offpeak-form"><div class="tf-grid">
+      <label class="tf-label">${tr("Date d’effet des horaires","Schedule effective date")}<input type="date" id="tf-offpeak-date" required min="${esc(contract.starts_on)}" ${contract.ends_on?`max="${esc(contract.ends_on)}"`:""} value="${esc(offpeakDraft.date)}"></label>
+      <label class="tf-label">${tr("Nouvelles plages HC","New off-peak windows")}<input id="tf-offpeak-hours" required maxlength="160" placeholder="22:30-06:30;13:00-15:00" value="${esc(offpeakDraft.hours)}"></label>
+    </div><div class="tf-row"><button type="submit" id="tf-offpeak-save" ${offpeakBusy?"disabled":""}>${tr("Enregistrer ces horaires","Save this schedule")}</button></div>
+    <p id="tf-offpeak-status" class="tf-feedback" role="status"></p></form></section>`;
+  }
+  function bindPageOffpeak(contract){
+    const form=root.querySelector("#tf-offpeak-form");
+    if(!form)return;
+    const date=form.querySelector("#tf-offpeak-date"),hours=form.querySelector("#tf-offpeak-hours"),status=form.querySelector("#tf-offpeak-status");
+    form.oninput=()=>{offpeakDraft={contract:contract.id,date:date.value,hours:hours.value};status.textContent="";};
+    async function saveChange(from,rawHours){
+      if(offpeakBusy)return;
+      if(dirty||manualBusy||marketBusy){status.textContent=tr("Terminez d’abord les autres modifications.","Finish the other edits first.");return;}
+      try{
+        const windows=rawHours===null?null:manualWindows(rawHours);
+        if(windows&&!windows.length)throw Error(tr("Renseignez au moins une plage HC.","Enter at least one off-peak window."));
+        const existing=changesFor(contract).some(change=>change.from===from);
+        if((existing||from<todayParis())&&!window.confirm(tr("Cette correction change les horaires à partir de cette date et peut recalculer les coûts déjà affichés. Continuer ?","This correction changes the hours from this date and may recalculate previous costs. Continue?")))return;
+        const next=structuredClone(conf),target=next.contracts.find(c=>c.id===contract.id);
+        target.offpeak_changes=changesFor(target).filter(change=>change.from!==from);
+        if(windows)target.offpeak_changes.push({from,windows});
+        target.offpeak_changes.sort((a,b)=>a.from.localeCompare(b.from));
+        offpeakBusy=true;
+        form.querySelector("#tf-offpeak-save").disabled=true;
+        conf=await request("",{method:"PUT",body:JSON.stringify(next)});
+        offpeakDraft={contract:contract.id,date:"",hours:""};
+        render();editorMsg(tr("Horaires enregistrés sur le serveur.","Schedule saved on the server."));void calculate();
+      }catch(error){status.textContent=error.message;}finally{
+        offpeakBusy=false;
+        const button=root.querySelector("#tf-offpeak-save");if(button)button.disabled=false;
+      }
+    }
+    form.onsubmit=event=>{event.preventDefault();if(form.reportValidity())void saveChange(date.value,hours.value);};
+    root.querySelectorAll("[data-edit-offpeak]").forEach(button=>button.onclick=()=>{
+      const change=changesFor(contract).find(item=>item.from===button.dataset.editOffpeak);
+      if(!change)return;
+      date.value=change.from;hours.value=offpeakWindowsText(change.windows);form.oninput();hours.focus();
+    });
+    root.querySelectorAll("[data-delete-offpeak]").forEach(button=>button.onclick=()=>void saveChange(button.dataset.deleteOffpeak,null));
   }
   function pageCopyForm(){return `<section><h2>${tr("Copier les tarifs vers des machines","Copy tariffs to nodes")}</h2><p class="tf-help">${tr("Choisissez une machine source et les destinations qui partagent son contrat et ses horaires HC. La copie remplace leurs tarifs. Les jetons « tarifs » des machines protégées se règlent dans leurs fiches sur le tableau de bord.","Choose a source node and destinations sharing its contract and off-peak hours. Copying replaces their tariffs. Set tariff tokens for protected nodes in their dashboard cards.")}</p>
     <label class="tf-label">${tr("Source","Source")}<select id="tf-copy-source"><option value="">${tr("Choisir une machine","Choose a node")}</option>${nodes.map(n=>option(n.id,n.name||n.id,copySource)).join("")}</select></label>
@@ -394,7 +447,7 @@ function bindMarket(){
     <p class="tf-help">${active?esc(`${active.supplier} · ${active.offer} · ${active.option.toUpperCase()} · ${active.kva} kVA`):tr("Aucun contrat actif pour ce site.","No active contract for this site.")}</p>
     <nav class="tf-page-nav" aria-label="${tr("Configuration des tarifs","Tariff configuration")}">${tabs.map(([key,label])=>`<button type="button" data-page-tab="${key}" ${key===activeTab?'aria-current="page"':""}>${label}</button>`).join("")}</nav>
     <p id="tf-status" class="tf-feedback" role="status">${esc(editorStatus)}</p>
-    <div class="tf-page-view" data-view="contract" ${activeTab==="contract"?"":"hidden"}>${pageContractForm()}</div>
+    <div class="tf-page-view" data-view="contract" ${activeTab==="contract"?"":"hidden"}>${pageContractForm()}${pageOffpeakForm(active)}</div>
     <div class="tf-page-view tf-advanced" data-view="history" ${activeTab==="history"?"":"hidden"}>${pageHistory()}${manualDraft.option==="tempo"||conf.contracts.some(c=>c.option==="tempo")?flatten(tempoEditor()):'<div hidden>'+flatten(tempoEditor())+'</div>'}</div>
     ${hub?`<div class="tf-page-view tf-advanced" data-view="sites" ${activeTab==="sites"?"":"hidden"}>${pageSites()}${pageCopyForm()}</div>`:""}
     <div class="tf-page-view" data-view="tools" ${activeTab==="tools"?"":"hidden"}><h2>${tr("Import / export","Import / export")}</h2><div class="tf-row"><button id="tf-export" type="button">${tr("Exporter JSON","Export JSON")}</button><button id="tf-import" type="button">${tr("Importer JSON","Import JSON")}</button><input type="file" accept="application/json" id="tf-file" hidden></div>
@@ -403,6 +456,7 @@ function bindMarket(){
     dates.forEach(([key,value])=>{if(value!==undefined)root.querySelector("#"+key).value=value;});if(tempoDate!==undefined)root.querySelector('[data-field="tempo-date"]').value=tempoDate;
     bind();if(cost)renderCost();
     root.querySelector('#tf-main-form').onsubmit=e=>e.preventDefault();
+    bindPageOffpeak(active);
     root.querySelectorAll('[data-page-tab]').forEach(button=>button.onclick=()=>{readEdits();activeTab=button.dataset.pageTab;render();});
     root.querySelectorAll('[data-edit-period]').forEach(button=>button.onclick=()=>{if(manualTouched&&!window.confirm(tr("Remplacer le brouillon du formulaire par cette période ?","Replace the form draft with this period?")))return;fillPageContract(conf.contracts.find(c=>c.id===button.dataset.editPeriod),button.dataset.periodFrom);activeTab="contract";render();});
     root.querySelectorAll('[data-delete-period]').forEach(button=>button.onclick=()=>{
@@ -446,7 +500,7 @@ function bindMarket(){
       ? `${activeContract.supplier} · ${activeContract.offer} · ${activeContract.option.toUpperCase()} · ${activeContract.kva} kVA`
       : tr("Aucun contrat","No contract");
     const activeDetails=activeContract?`${Object.entries(activeRevision?.eur_kwh||{}).map(([key,value])=>`${key.toUpperCase()} ${money(value)}/kWh`).join(" · ")} · ${activeRevision?.annual_subscription_eur!=null?money(activeRevision.annual_subscription_eur)+"/"+tr("an","year"):tr("Abonnement inconnu","Subscription unknown")} · ${tr("Tarif depuis","Rate from")} ${activeRevision?.from||"?"} · ${esc(activeRevision?.source||tr("Prix manquant","Missing price"))} ${esc(activeRevision?.retrieved_at?.slice(0,10)||"")}`:tr("Aucun contrat actif : choisissez une offre.","No active contract: choose an offer.");
-    const pricingReason=!conf.enabled?tr("Tarification désactivée","Pricing disabled"):!activeContract?tr("Aucun contrat actif","No active contract"):!activeRevision?tr("Aucun prix valide aujourd'hui","No valid price today"):activeContract.option==="hphc"&&!activeContract.offpeak.length?tr("Horaires HC du compteur manquants : coût en euros impossible","Meter off-peak hours missing: euro cost unavailable"):tr("Prêt pour les relevés couverts par ce tarif","Ready for readings covered by this rate");
+    const pricingReason=!conf.enabled?tr("Tarification désactivée","Pricing disabled"):!activeContract?tr("Aucun contrat actif","No active contract"):!activeRevision?tr("Aucun prix valide aujourd'hui","No valid price today"):["hphc","custom"].includes(activeContract.option)&&!offpeakForDate(activeContract,todayParis()).length?tr("Horaires HC du compteur manquants : coût en euros impossible","Meter off-peak hours missing: euro cost unavailable"):tr("Prêt pour les relevés couverts par ce tarif","Ready for readings covered by this rate");
     root.innerHTML=`<details class="tf-main" ${panelOpen?"open":""}>
     <summary class="tf-main-summary"><span class="tf-main-name">${tr("Tarification électrique France","French electricity pricing")} <span class="tf-beta">BÊTA</span></span>
     <span class="tf-main-status">${tr(conf.enabled?"Activée":"Désactivée",conf.enabled?"Enabled":"Disabled")}</span>

@@ -1551,8 +1551,22 @@ mod tests {
 
     #[tokio::test]
     async fn tariff_propagation_updates_only_selected_nodes_and_hub() {
+        check_tariff_propagation(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn tariff_propagation_copies_dated_schedules_to_compatible_destination() {
+        check_tariff_propagation(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn tariff_propagation_does_not_overwrite_old_destination_with_dated_schedules() {
+        check_tariff_propagation(true, false).await;
+    }
+
+    async fn check_tariff_propagation(dated: bool, target_supports_dated: bool) {
         use powerwatch_core::tariffs_fr::TariffConfig;
-        let source_config: TariffConfig = serde_json::from_value(serde_json::json!({
+        let mut source_config: TariffConfig = serde_json::from_value(serde_json::json!({
             "enabled": true,
             "country": "FR",
             "sites": [{"id":"local","name":"Local"}],
@@ -1560,6 +1574,11 @@ mod tests {
                 "offer":"Online","option":"hphc","starts_on":"2026-10-11","kva":6,
                 "revisions":[{"from":"2026-10-11","eur_kwh":{"hp":0.2237,"hc":0.1449}}]}]
         })).unwrap();
+        if dated {
+            source_config.contracts[0].offpeak_changes.push(serde_json::from_value(serde_json::json!({
+                "from":"2027-04-01","windows":[{"from":"13:00","to":"15:00"}]
+            })).unwrap());
+        }
         let source_router = Router::new().route("/api/tariffs-fr", get({
             let config = source_config.clone();
             move || async move { Json(config.clone()) }
@@ -1569,7 +1588,10 @@ mod tests {
         let source_server = tokio::spawn(axum::serve(source_listener, source_router).into_future());
 
         let received = Arc::new(Mutex::new(None::<TariffConfig>));
-        let target_router = Router::new().route("/api/tariffs-fr", get(|| async {Json(TariffConfig::default())})
+        let target_router = Router::new().route("/api/tariffs-fr", get(move || async move {
+            ([(powerwatch_core::tariffs_fr::DATED_OFFPEAK_HEADER,
+                if target_supports_dated { "1" } else { "0" })], Json(TariffConfig::default()))
+        })
             .put({
                 let received = received.clone();
                 move |headers: HeaderMap, Json(config): Json<TariffConfig>| {
@@ -1599,12 +1621,22 @@ mod tests {
         let result = hub_tariff_propagate(State(state.clone()), Json(TariffPropagationRequest {
             source_id: "source".into(), target_ids: vec!["target".into()], include_hub: true,
         })).await.unwrap().0;
+        if dated && !target_supports_dated {
+            assert!(result.updated.is_empty());
+            assert!(result.failed[0].contains("horaires datés"));
+            assert!(result.hub_updated);
+            assert!(received.lock().unwrap().is_none());
+            source_server.abort();
+            target_server.abort();
+            return;
+        }
         assert_eq!(result.updated, vec!["target"]);
         assert!(result.failed.is_empty());
         assert!(result.hub_updated);
         let copy = received.lock().unwrap().clone().unwrap();
         assert_eq!(copy.contracts[0].offer, "Online");
         assert_eq!(copy.contracts[0].site_id, "local");
+        assert_eq!(copy.contracts[0].offpeak_changes.len(),usize::from(dated));
         let hub = powerwatch_core::tariffs_fr::load(&state.storage.lock().unwrap().conn).unwrap();
         let shared = hub.sites.iter().find(|site|site.id.starts_with("hub_shared_")).unwrap();
         assert!(shared.nodes.contains(&"source".into()));

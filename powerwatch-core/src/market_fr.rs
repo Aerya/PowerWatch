@@ -221,10 +221,10 @@ pub fn import_offer_at(
         if replace_contract_id != Some(old.id.as_str()) {
             return Err(format!("replacement confirmation required for active contract {}", old.id));
         }
-        if old.starts_on >= effective_from && !old.revisions.is_empty() {
+        if old.starts_on >= effective_from && (!old.revisions.is_empty() || !old.offpeak_changes.is_empty()) {
             return Err("existing price history overlaps the selected effective date".into());
         }
-        if old.revisions.is_empty() {
+        if old.revisions.is_empty() && old.offpeak_changes.is_empty() {
             config.contracts.remove(index);
         } else {
             config.contracts[index].ends_on = effective_from.pred_opt();
@@ -237,7 +237,7 @@ pub fn import_offer_at(
         config.contracts.push(TariffContract {
             id: contract_id.into(), site_id: site_id.into(), supplier: offer.supplier.clone(),
             offer: offer.offer.clone(), option: offer.option.clone(), starts_on: effective_from,
-            ends_on: None, kva: offer.kva, offpeak: Vec::new(), revisions: Vec::new(),
+            ends_on: None, kva: offer.kva, offpeak: Vec::new(), offpeak_changes: Vec::new(), revisions: Vec::new(),
         });
     }
     if let Some(contract) = config.contracts.iter_mut().find(|c| c.id == contract_id) {
