@@ -10,10 +10,11 @@ struct FranceSyncRequest { kind:String, contract_id:Option<String> }
 struct FranceSyncResponse { message:String, config:powerwatch_core::tariffs_fr::TariffConfig }
 async fn tariff_fr_get(
     State(state):State<AppState>,
-)->Result<Json<powerwatch_core::tariffs_fr::TariffConfig>,(StatusCode,String)> {
+)->Result<impl IntoResponse,(StatusCode,String)> {
     let locked=state.storage.lock().map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"storage poisoned".into()))?;
     let db=locked.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE,"history storage unavailable".into()))?;
-    powerwatch_core::tariffs_fr::load(db.tariff_connection()).map(Json)
+    powerwatch_core::tariffs_fr::load(db.tariff_connection())
+        .map(|config| ([(powerwatch_core::tariffs_fr::DATED_OFFPEAK_HEADER, "1")], Json(config)))
         .map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))
 }
 async fn tariff_fr_put(

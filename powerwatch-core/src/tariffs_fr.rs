@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
+pub const DATED_OFFPEAK_HEADER: &str = "x-powerwatch-dated-offpeak";
+
 pub const CRE_BASE: &str = "https://www.cre.fr/fileadmin/Documents/Open_data/Marches_de_detail/Option_Base.csv";
 pub const CRE_HPHC: &str = "https://www.cre.fr/fileadmin/Documents/Open_data/Marches_de_detail/Option_HPHC.csv";
 pub const CRE_TEMPO: &str = "https://www.cre.fr/fileadmin/Documents/Open_data/Marches_de_detail/Option_Tempo.csv";
@@ -18,6 +20,11 @@ fn default_fr() -> String { "FR".into() }
 fn default_hp() -> Vec<OffpeakWindow> { Vec::new() }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OffpeakWindow { pub from: String, pub to: String }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OffpeakChange {
+    pub from: NaiveDate,
+    pub windows: Vec<OffpeakWindow>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TariffSite {
     pub id: String, pub name: String,
@@ -46,6 +53,9 @@ pub struct TariffContract {
     #[serde(default)] pub ends_on: Option<NaiveDate>, // inclusive
     pub kva: u32,
     #[serde(default = "default_hp")] pub offpeak: Vec<OffpeakWindow>,
+    /// Optional full replacements of the meter's daily windows, effective on local dates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offpeak_changes: Vec<OffpeakChange>,
     #[serde(default)] pub revisions: Vec<PriceRevision>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +115,13 @@ pub fn save(conn:&Connection,config:&TariffConfig)->Result<TariffConfig,String> 
 }
 fn key_valid(s:&str)->bool { !s.is_empty()&&s.len()<=96&&s.chars().all(|c|c.is_ascii_alphanumeric()||"_-".contains(c)) }
 fn parse_time(s:&str)->Result<NaiveTime,String> { NaiveTime::parse_from_str(s,"%H:%M").map_err(|_|format!("invalid time {s}; HH:MM required")) }
+fn validate_windows(windows: &[OffpeakWindow])->Result<(),String> {
+    if windows.len()>12 {return Err("too many HP/HC windows".into());}
+    for w in windows {
+        if parse_time(&w.from)?==parse_time(&w.to)? {return Err("off-peak window has zero duration".into());}
+    }
+    Ok(())
+}
 fn validate(config:&TariffConfig)->Result<(),String> {
     if config.country!="FR" {return Err("only FR is supported in this beta".into());}
     if config.sites.len()>100 || config.contracts.len()>200 || config.tempo_days.len()>12000 {return Err("tariff config too large".into());}
@@ -120,8 +137,17 @@ fn validate(config:&TariffConfig)->Result<(),String> {
         if c.supplier.trim().is_empty()||c.supplier.len()>120||c.offer.trim().is_empty()||c.offer.len()>120 {return Err("invalid supplier/offer".into());}
         if !["base","hphc","tempo","custom"].contains(&c.option.as_str()) || !(1..=36).contains(&c.kva) {return Err("invalid option or kVA".into());}
         if c.ends_on.is_some_and(|end|end<c.starts_on) {return Err("contract end before start".into());}
-        if c.offpeak.len()>12 {return Err("too many HP/HC windows".into());}
-        for w in &c.offpeak {if parse_time(&w.from)?==parse_time(&w.to)? {return Err("off-peak window has zero duration".into());}}
+        validate_windows(&c.offpeak)?;
+        if c.offpeak_changes.len()>100 {return Err("too many dated off-peak schedules".into());}
+        let mut dates=HashSet::new();
+        for change in &c.offpeak_changes {
+            if change.from<c.starts_on || !dates.insert(change.from) {
+                return Err("off-peak schedule date is before the contract or duplicated".into());
+            }
+            // Closing a contract may leave planned schedules beyond its end. These remain inert.
+            if change.windows.is_empty() {return Err("dated off-peak schedule needs at least one window".into());}
+            validate_windows(&change.windows)?;
+        }
         if c.revisions.len()>250 {return Err("too many price revisions".into());}
         for rev in &c.revisions {
             if rev.until.is_some_and(|end|end<rev.from) {return Err("price revision end before start".into());}
@@ -341,13 +367,19 @@ fn in_offpeak(time:NaiveTime,windows:&[OffpeakWindow])->bool {
         if a<b{time>=a&&time<b}else{time>=a||time<b}
     })
 }
+fn offpeak_at(contract: &TariffContract, date: NaiveDate) -> &[OffpeakWindow] {
+    contract.offpeak_changes.iter().filter(|change|change.from<=date)
+        .max_by_key(|change|change.from).map_or(&contract.offpeak, |change|&change.windows)
+}
 fn category(config:&TariffConfig,contract:&TariffContract,when:DateTime<Utc>)->Option<String> {
     let local=when.with_timezone(&Paris);
     let date=local.date_naive();
-    let hc=in_offpeak(local.time(),&contract.offpeak);
     match contract.option.as_str(){
         "base"=>Some("base".into()),
-        "hphc"|"custom"=>if contract.offpeak.is_empty(){None}else{Some(if hc{"hc"}else{"hp"}.into())},
+        "hphc"|"custom"=>{
+            let windows=offpeak_at(contract,date);
+            if windows.is_empty(){None}else{Some(if in_offpeak(local.time(),windows){"hc"}else{"hp"}.into())}
+        },
         "tempo"=>{
             let day=if local.hour()<6 {date.pred_opt()?}else{date};
             let color=config.tempo_days.get(&day.to_string())?.color.as_str();
@@ -392,7 +424,7 @@ pub fn price_slices(config:&TariffConfig,site:&str,slices:&[EnergySlice])->CostS
                 let reason=match contract {
                     None=>"no contract for this historical period",
                     Some(c) if price_at(c,date).is_none()=>"no price revision for this historical period",
-                    Some(c) if ["hphc","custom"].contains(&c.option.as_str()) && c.offpeak.is_empty()=>"meter off-peak hours are missing",
+                    Some(c) if ["hphc","custom"].contains(&c.option.as_str()) && offpeak_at(c,date).is_empty()=>"meter off-peak hours are missing",
                     Some(c) if c.option=="tempo" && category(config,c,at).is_none()=>"official Tempo color is missing",
                     Some(_)=>"price missing for this tariff category",
                 };
@@ -673,7 +705,7 @@ mod tests {
     use chrono::TimeZone;
     fn sample()->TariffConfig {
         let mut c=TariffConfig::default();c.enabled=true;
-        c.contracts.push(TariffContract{id:"contract".into(),site_id:"local".into(),supplier:"EDF".into(),offer:"Tarif Bleu".into(),option:"hphc".into(),starts_on:NaiveDate::from_ymd_opt(2026,1,1).unwrap(),ends_on:None,kva:6,offpeak:vec![OffpeakWindow{from:"22:30".into(),to:"06:30".into()}],revisions:vec![PriceRevision{from:NaiveDate::from_ymd_opt(2026,1,1).unwrap(),until:None,eur_kwh:BTreeMap::from([("hp".into(),0.30),("hc".into(),0.15)]),annual_subscription_eur:Some(120.0),source:"manual".into(),source_url:None,manual:true,retrieved_at:None}]});c
+        c.contracts.push(TariffContract{id:"contract".into(),site_id:"local".into(),supplier:"EDF".into(),offer:"Tarif Bleu".into(),option:"hphc".into(),starts_on:NaiveDate::from_ymd_opt(2026,1,1).unwrap(),ends_on:None,kva:6,offpeak:vec![OffpeakWindow{from:"22:30".into(),to:"06:30".into()}],offpeak_changes:vec![],revisions:vec![PriceRevision{from:NaiveDate::from_ymd_opt(2026,1,1).unwrap(),until:None,eur_kwh:BTreeMap::from([("hp".into(),0.30),("hc".into(),0.15)]),annual_subscription_eur:Some(120.0),source:"manual".into(),source_url:None,manual:true,retrieved_at:None}]});c
     }
     #[test]
     fn chart_cost_sums_sites_and_excludes_subscription_and_excluded_nodes() {
@@ -876,6 +908,79 @@ mod tests {
         let slices=[EnergySlice{start:t,end:t+3600,wh:1000.0,estimated_wh:1000.0,covered_seconds:3600.0,approximate:false}];
         let p=price_slices(&c,"local",&slices);
         assert!((p.energy_cost_eur-0.225).abs()<1e-8);
+    }
+    fn dated_windows(date: &str, windows: &[(&str, &str)]) -> OffpeakChange {
+        OffpeakChange {
+            from: date.parse().unwrap(),
+            windows: windows.iter().map(|(from,to)| OffpeakWindow {
+                from: (*from).into(), to: (*to).into(),
+            }).collect(),
+        }
+    }
+
+    fn hourly_slice(start: DateTime<chrono_tz::Tz>) -> EnergySlice {
+        let start = start.timestamp();
+        EnergySlice { start, end: start+3600, wh: 1000.0, estimated_wh: 0.0,
+            covered_seconds: 3600.0, approximate: false }
+    }
+
+    #[test]
+    fn dated_offpeak_switches_at_paris_midnight_and_preserves_history() {
+        let legacy = sample();
+        let mut config = legacy.clone();
+        let changes = &mut config.contracts[0].offpeak_changes;
+        // Unsorted input: use the latest effective date, not the last stored entry.
+        changes.push(dated_windows("2027-11-01", &[("22:30","06:30")]));
+        changes.push(dated_windows("2027-04-01", &[("01:00","06:00"),("13:00","16:00")]));
+        validate(&config).unwrap();
+        let check = |slice: EnergySlice, expected: f64| {
+            let stats = price_slices(&config,"local",&[slice]);
+            assert!((stats.energy_cost_eur-expected).abs()<1e-9, "{stats:?}");
+            assert!((stats.billed_energy_kwh-1.0).abs()<1e-9);
+        };
+        let before = hourly_slice(Paris.with_ymd_and_hms(2027,3,31,13,0,0).single().unwrap());
+        check(before.clone(),price_slices(&legacy,"local",&[before]).energy_cost_eur);
+        check(hourly_slice(Paris.with_ymd_and_hms(2027,3,31,23,30,0).single().unwrap()),0.225);
+        check(hourly_slice(Paris.with_ymd_and_hms(2027,4,1,13,0,0).single().unwrap()),0.15);
+        check(hourly_slice(Paris.with_ymd_and_hms(2027,11,1,13,0,0).single().unwrap()),0.30);
+        check(hourly_slice(Paris.with_ymd_and_hms(2027,11,2,0,0,0).single().unwrap()),0.15);
+        let db = Connection::open_in_memory().unwrap();
+        save(&db,&config).unwrap();
+        assert_eq!(load(&db).unwrap().contracts[0].offpeak_changes.len(),2);
+    }
+
+    #[test]
+    fn old_tariff_json_still_works_and_new_hours_do_not_fill_unknown_history() {
+        let json = serde_json::to_value(sample()).unwrap();
+        assert!(json["contracts"][0].get("offpeak_changes").is_none());
+        let mut config: TariffConfig = serde_json::from_value(json).unwrap();
+        assert!(config.contracts[0].offpeak_changes.is_empty());
+        config.contracts[0].option = "custom".into();
+        config.contracts[0].offpeak.clear();
+        config.contracts[0].offpeak_changes.push(dated_windows("2027-03-28",&[("01:30","03:30")]));
+        let before = hourly_slice(Paris.with_ymd_and_hms(2027,3,27,1,30,0).single().unwrap());
+        let history = price_slices(&config,"local",&[before]);
+        assert!((history.unpriced_kwh-1.0).abs()<1e-9);
+        assert!(history.warnings.iter().any(|w|w=="meter off-peak hours are missing"));
+        let after = hourly_slice(Paris.with_ymd_and_hms(2027,3,28,1,30,0).single().unwrap());
+        assert!((price_slices(&config,"local",&[after]).energy_cost_eur-0.15).abs()<1e-9);
+    }
+
+    #[test]
+    fn rejects_invalid_dated_schedules_without_changing_legacy_validation() {
+        let mut config = sample();
+        for change in [
+            dated_windows("2025-12-31",&[("22:30","06:30")]),
+            dated_windows("2027-04-01",&[]),
+            dated_windows("2027-04-01",&[("25:00","06:00")]),
+            dated_windows("2027-04-01",&[("22:30","22:30")]),
+        ] {
+            config.contracts[0].offpeak_changes = vec![change];
+            assert!(validate(&config).is_err());
+        }
+        let change = dated_windows("2027-04-01",&[("22:30","06:30")]);
+        config.contracts[0].offpeak_changes = vec![change.clone(),change];
+        assert!(validate(&config).is_err());
     }
     #[test] fn missing_meter_offpeak_slots_do_not_guess_hourly_costs(){
         let mut c=sample();c.contracts[0].offpeak.clear();

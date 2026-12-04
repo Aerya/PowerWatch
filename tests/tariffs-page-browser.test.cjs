@@ -64,3 +64,36 @@ for(const mode of ['local','hub'])test(`${mode}: deleting tariff periods require
  document.querySelector('#result').textContent=JSON.stringify({cancelled,beforeSave,dirty,remaining,last:config.contracts[0].revisions.length,writes});})();`));
  assert.equal(result.cancelled,2);assert.equal(result.beforeSave,2);assert.match(result.dirty,/non enregistr/);assert.equal(result.remaining.length,1);assert.equal(result.remaining[0].from,'2026-02-01');assert.equal(result.remaining[0].until,'2026-07-31');assert.equal(result.last,0);assert.equal(result.writes,4);
 });
+
+for(const mode of ['local','hub'])test(mode+': dated off-peak schedules save independently of the contract and rates',{skip:!chromium},()=>{
+ const result=browser(page(mode, `(async()=>{
+  const wait=()=>new Promise(r=>setTimeout(r,100));
+  const q=selector=>{const el=document.querySelector(selector);if(!el)throw Error("Missing "+selector+": "+document.querySelector("#tf-manual-status")?.textContent);return el;};
+  const fill=(selector,value)=>{const element=q(selector);element.value=value;element.dispatchEvent(new Event('input',{bubbles:true}));element.dispatchEvent(new Event('change',{bubbles:true}));};
+  await wait();
+  for(const [key,value] of Object.entries({supplier:'Fournisseur',offer:'Offre',option:'hphc',starts_on:'2026-01-01',price_from:'2026-01-01',hp:'.3',hc:'.15',offpeak:'22:30-06:30'}))fill('[data-manual='+key+']',value);
+  q('#tf-manual-save').click();await wait();
+  const baseline=structuredClone(config.contracts[0]);
+  fill('#tf-offpeak-date','2090-04-01');fill('#tf-offpeak-hours','01:00-06:00;13:00-16:00');
+  q('[data-page-lang=en]').click();await wait();
+  const draft=q('#tf-offpeak-hours').value, draftWrites=writes;
+  q('#tf-offpeak-save').click();await wait();
+  const first=structuredClone(config.contracts[0]);
+  q('[data-edit-offpeak]').click();const edit=q('#tf-offpeak-date').value;
+  fill('#tf-offpeak-hours','01:30-06:00;13:00-16:30');q('#tf-offpeak-save').click();await wait();
+  const revised=structuredClone(config.contracts[0].offpeak_changes);
+  window.confirm=()=>false;q('[data-delete-offpeak]').click();await wait();
+  const afterCancel=config.contracts[0].offpeak_changes.length;
+  window.confirm=()=>true;q('[data-delete-offpeak]').click();await wait();
+  document.querySelector('#result').textContent=JSON.stringify({baseline,first,revised,draft,draftWrites,edit,afterCancel,writes,left:config.contracts[0].offpeak_changes.length});
+ })().catch(error=>document.querySelector("#result").textContent=JSON.stringify({error:error.message,stack:error.stack,writes}));`));
+ assert.ok(!result.error,JSON.stringify(result));
+ assert.equal(result.draftWrites,1);
+ assert.equal(result.draft,'01:00-06:00;13:00-16:00');
+ assert.equal(result.edit,'2090-04-01');
+ const {offpeak_changes,...unchanged}=result.first;
+ assert.deepEqual(unchanged,result.baseline);
+ assert.deepEqual(offpeak_changes,[{from:'2090-04-01',windows:[{from:'01:00',to:'06:00'},{from:'13:00',to:'16:00'}]}]);
+ assert.deepEqual(result.revised,[{from:'2090-04-01',windows:[{from:'01:30',to:'06:00'},{from:'13:00',to:'16:30'}]}]);
+ assert.equal(result.afterCancel,1);assert.equal(result.left,0);assert.equal(result.writes,4);
+});
