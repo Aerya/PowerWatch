@@ -2014,6 +2014,7 @@ setInterval(refreshAlertsSummary, 3000);
 </script>
 <script>document.addEventListener("DOMContentLoaded",()=>{const label=document.querySelector("[data-settings-tariffs]");const update=()=>{label.textContent=document.documentElement.lang==="en"?"Tariffs":"Tarifs"};update();new MutationObserver(update).observe(document.documentElement,{attributes:true,attributeFilter:["lang"]});});</script>
 <script src="/static/home-assistant.js" defer></script>
+<script src="/static/whats-new.js" defer></script>
 <script>window.addEventListener("DOMContentLoaded",()=>window.PowerWatchHA?.init({endpoint:"/api/home-assistant",hub:false,}));</script>
 </body>
 </html>
