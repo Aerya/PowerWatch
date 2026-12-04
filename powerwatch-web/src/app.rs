@@ -46,6 +46,10 @@ const AUTH_JS: &str = include_str!("../static/auth.js");
 const TARIFF_FR_JS: &str = include_str!("../../assets/tariffs-fr.js");
 const TARIFF_PAGE: &str = include_str!("../../assets/tariffs-page.html");
 const COST_CHART_JS: &str = include_str!("../../assets/cost-chart.js");
+const WHATS_NEW_JS: &str = include_str!("../../assets/whats-new.js");
+async fn whats_new_js() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], WHATS_NEW_JS)
+}
 async fn tariffs_page() -> impl IntoResponse {
     Html(TARIFF_PAGE.replace("__MODE__", "local").replace(
         "__AUTH_SCRIPT__",
@@ -793,6 +797,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/static/home-assistant.css",get(ha_css))
         .route("/tariffs",get(tariffs_page))
         .route("/static/cost-chart.js",get(cost_chart_js))
+        .route("/static/whats-new.js",get(whats_new_js))
         .route("/static/tariffs-fr.css",get(tariffs_css))
         .route("/static/theme.js",get(theme_js))
         .route("/static/theme.css",get(theme_css))

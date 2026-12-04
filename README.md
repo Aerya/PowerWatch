@@ -15,6 +15,12 @@
   <em>PowerWatch Hub centralise la consommation de plusieurs machines dans un seul dashboard.</em>
 </p>
 
+### Nouveau — heures creuses datées
+
+Les horaires d’heures creuses peuvent changer à une date précise, sans modifier les prix ni recalculer les relevés passés. Dans **Tarifs → Mon contrat → Changements d’heures creuses**, saisissez la date d’effet et toutes les nouvelles plages indiquées par votre fournisseur. Pour les horaires été/hiver, ajoutez chaque bascule confirmée. PowerWatch et le Hub présentent cette nouveauté dans une fenêtre affichée une seule fois après la mise à jour ; le bouton **Nouveautés** permet de la rouvrir.
+
+Pour copier ces horaires entre machines, mettez d’abord à jour le Hub et les instances concernées.
+
 ### Sécurité TLS — octobre 2026
 
 Mise à jour des certificats et des composants TLS des images après l’incident eMudhra. Les contrôles couvrent les chaînes compromises, dont les deux cas « No CT », et une connexion HTTPS valide. Une image déjà en cours d’exécution reste inchangée : son remplacement doit être planifié après validation.
