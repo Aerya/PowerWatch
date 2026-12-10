@@ -1,4 +1,9 @@
 # PowerWatch
+
+This version selectively incorporates fixes from [the original PowerWatch](https://github.com/lnpotter/PowerWatch) while preserving the fork's additions. Web and terminal suggestions stay stable during a threshold excursion, clear after 5 seconds below the threshold, and can be dismissed until the next sustained excursion. Confirmation shows the actual command; each token identifies only its own suggestion, and execution failures keep the suggestion visible. The incorrect screensaver suggestion has been removed. In the terminal, use arrow keys to select, Enter then `y` to apply, `n` to cancel, and `d` to dismiss.
+
+SQLite writes for each sampling cycle share one transaction. File databases use WAL with a 5-second busy timeout, preserving SQLite's synchronous level. **The 30 days of raw readings, long-term aggregates, energy totals and existing tariffs are preserved.** Network block devices (`nbd`) are excluded from physical-disk estimates. To back up a running database, use SQLite `.backup` so that data still in the WAL journal is included.
+
 <p align="center">
   <img src="docs/images/powerwatch-aerya-logo.png" alt="PowerWatch" width="720">
 </p>

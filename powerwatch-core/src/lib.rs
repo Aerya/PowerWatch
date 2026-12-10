@@ -16,3 +16,6 @@ pub mod storage;
 pub mod suggestions;
 
 pub mod home_assistant;
+
+pub mod profile;
+pub mod suggestion_board;

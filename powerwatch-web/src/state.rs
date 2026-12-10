@@ -55,16 +55,14 @@ pub fn start_sampling_loop(
             alerts_loop.evaluate(&snapshot);
 
             if log_continuously && last_history_write.elapsed() >= history_interval {
-                let readings: Vec<_> = snapshot.readings().cloned().collect();
                 let total = snapshot.total();
 
                 if let Ok(mut guard) = storage.lock() {
                     if let Some(db) = guard.as_mut() {
-                        for reading in &readings {
-                            let _ = db.insert_reading(reading);
+                        if let Err(error) = db.insert_snapshot(&snapshot) {
+                            eprintln!("warning: history write failed: {error:?}");
                         }
                         if let Some(total) = total {
-                            let _ = db.insert_reading(&total);
                             // The energy cursor is durable and independent of raw-history retention.
                             let gap = history_interval.as_secs().saturating_mul(3).max(60)
                                 .min(i64::MAX as u64) as i64;

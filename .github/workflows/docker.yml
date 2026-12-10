@@ -55,7 +55,7 @@ jobs:
         run: node --test tests/*.test.cjs
 
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   docker:
     name: Docker ${{ matrix.arch }} native
