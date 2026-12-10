@@ -1,4 +1,5 @@
 use crate::model::{Component, Confidence, SensorReading};
+use crate::sampler::Snapshot;
 use crate::energy::{self, EnergyStats};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
@@ -28,6 +29,11 @@ pub struct Storage {
 impl Storage {
     pub fn open(path: &std::path::Path) -> Result<Self, StorageError> {
         let conn = Connection::open(path).map_err(|e| StorageError::OpenFailed(e.to_string()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| StorageError::OpenFailed(e.to_string()))?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0))
+            .map_err(|e| StorageError::OpenFailed(e.to_string()))?;
+        // Keep SQLite's default synchronous level for durable energy/tariff data.
         let mut storage = Self { conn };
         storage.create_schema()?;
         // Upgrade existing installations: recover energy from actual raw total readings.
@@ -111,18 +117,33 @@ impl Storage {
         };
 
         self.conn
-            .execute(
-                "INSERT INTO readings (component, watts, confidence, ts) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![
+            .prepare_cached("INSERT INTO readings (component, watts, confidence, ts) VALUES (?1, ?2, ?3, ?4)")
+            .and_then(|mut statement| statement.execute(rusqlite::params![
                     component_json,
                     reading.watts,
                     confidence,
                     reading.timestamp.to_rfc3339()
-                ],
-            )
+                ]))
             .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
 
         Ok(())
+    }
+
+    /// Store one sampling cycle atomically, without changing history retention.
+    pub fn insert_snapshot(&self, snapshot: &Snapshot) -> Result<usize, StorageError> {
+        let tx = self.conn.unchecked_transaction()
+            .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
+        let mut inserted = 0;
+        for reading in snapshot.readings() {
+            self.insert_reading(reading)?;
+            inserted += 1;
+        }
+        if let Some(total) = snapshot.total() {
+            self.insert_reading(&total)?;
+            inserted += 1;
+        }
+        tx.commit().map_err(|e| StorageError::QueryFailed(e.to_string()))?;
+        Ok(inserted)
     }
 
     pub fn readings_since(&self, since: DateTime<Utc>) -> Result<Vec<SensorReading>, StorageError> {
@@ -400,4 +421,63 @@ mod tests {
         assert_eq!(total.min_watts, 10.0);
         assert_eq!(total.max_watts, 20.0);
     }
+    fn snapshot_at(timestamp: DateTime<Utc>) -> Snapshot {
+        Snapshot {
+            timestamp,
+            results: vec![("cpu".into(), Ok(reading(Component::Cpu, 30.0, Confidence::Measured, timestamp)))],
+        }
+    }
+
+    #[test]
+    fn a_failed_snapshot_rolls_back_all_of_its_readings() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.conn.execute_batch(
+            r#"CREATE TRIGGER reject_total BEFORE INSERT ON readings
+             WHEN NEW.component = '"Total"' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;"#
+        ).unwrap();
+        let now = Utc::now();
+        assert!(storage.insert_snapshot(&snapshot_at(now)).is_err());
+        assert!(storage.readings_since(now - Duration::seconds(1)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wal_upgrade_preserves_thirty_days_tariffs_and_energy_across_reopen() {
+        use crate::tariffs_fr;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.sqlite");
+        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let saved_config;
+        let before;
+        {
+            let mut storage = Storage::open(&path).unwrap();
+            // Recreate the former journal mode to exercise upgrading an existing database.
+            storage.conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0)).unwrap();
+            let config = tariffs_fr::TariffConfig { enabled: true, ..Default::default() };
+            saved_config = serde_json::to_value(tariffs_fr::save(&storage.conn, &config).unwrap()).unwrap();
+            for days in [31, 30, 29, 8, 7, 0] {
+                assert_eq!(storage.insert_snapshot(&snapshot_at(now - Duration::days(days))).unwrap(), 2);
+            }
+            for seconds in [0, 60] {
+                storage.record_energy(&reading(Component::Total, 30.0, Confidence::Measured, now - Duration::seconds(60 - seconds)), 180).unwrap();
+            }
+            before = storage.energy_stats(None, now.timestamp()).unwrap().energy_kwh;
+        }
+        {
+            let mut upgraded = Storage::open(&path).unwrap();
+            assert_eq!(upgraded.conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "wal");
+            assert_eq!(upgraded.readings_since(now - Duration::days(32)).unwrap().len(), 12);
+            upgraded.compact_history(now).unwrap();
+            let raw = upgraded.readings_since(now - Duration::days(32)).unwrap();
+            assert_eq!(raw.len(), 10); // Only the 31-day sample is compacted.
+            assert!(raw.iter().all(|r| r.timestamp >= now - Duration::days(30)));
+            assert!(raw.iter().any(|r| r.timestamp == now - Duration::days(30)));
+            let rolled: i64 = upgraded.conn.query_row("SELECT COUNT(*) FROM history_rollups", [], |r| r.get(0)).unwrap();
+            assert_eq!(rolled, 2);
+        }
+        let reopened = Storage::open(&path).unwrap();
+        assert_eq!(reopened.readings_since(now - Duration::days(30)).unwrap().len(), 10);
+        assert_eq!(serde_json::to_value(tariffs_fr::load(&reopened.conn).unwrap()).unwrap(), saved_config);
+        assert_eq!(reopened.energy_stats(None, now.timestamp()).unwrap().energy_kwh, before);
+    }
+
 }

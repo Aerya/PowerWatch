@@ -1,4 +1,9 @@
 # PowerWatch
+
+Cette version reprend les corrections utiles de [PowerWatch original](https://github.com/lnpotter/PowerWatch) en conservant les ajouts du fork. Les suggestions de la WebUI et du terminal restent stables pendant un dépassement, disparaissent après 5 secondes sous le seuil et peuvent être ignorées jusqu'au prochain dépassement durable. La confirmation affiche la commande réelle ; chaque jeton désigne uniquement la suggestion choisie, et une erreur d'exécution conserve la suggestion. La suggestion d'économiseur d'écran incorrecte est supprimée. Dans le terminal : flèches pour sélectionner, Entrée puis `y` pour appliquer, `n` pour annuler et `d` pour ignorer.
+
+Les écritures SQLite d'un cycle sont regroupées dans une transaction et les bases sur disque utilisent WAL, avec une attente maximale de 5 secondes en cas de verrouillage. Le niveau de synchronisation SQLite est conservé. **Les 30 jours de relevés bruts, les agrégations longue durée, les cumuls énergétiques et les tarifs existants sont préservés.** Les périphériques réseau `nbd` sont exclus des estimations de disques physiques. Pour sauvegarder une base active, utilisez la commande SQLite `.backup` afin d’inclure les données encore présentes dans le journal WAL.
+
 <p align="center">
   <img src="docs/images/powerwatch-aerya-logo.png" alt="PowerWatch" width="720">
 </p>

@@ -302,6 +302,9 @@
     border-top: 1px solid var(--border);
     padding-top: 20px;
   }
+  .suggestion-controls { display: flex; align-items: center; gap: 8px; }
+  .dismiss-suggestion { background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; padding: 2px 6px; }
+  .dismiss-suggestion:focus-visible { outline: 2px solid var(--measured); }
   .suggestion-card {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -1320,7 +1323,10 @@ async function refreshSuggestions() {
   }
 }
 
+let suggestionCommands = Object.create(null);
+
 function renderSuggestions(proposals) {
+  suggestionCommands = Object.create(null);
   const section = document.getElementById("suggestions-section");
   const container = document.getElementById("suggestions-container");
 
@@ -1334,6 +1340,7 @@ function renderSuggestions(proposals) {
 
   for (const proposal of proposals) {
     const s = proposal.suggestion;
+    if (proposal.token) suggestionCommands[proposal.token] = proposal.command || "";
     const card = document.createElement("div");
     card.className = `suggestion-card ${s.severity.toLowerCase()}`;
 
@@ -1360,11 +1367,27 @@ function renderSuggestions(proposals) {
     card.innerHTML = `
       <div class="suggestion-header">
         <span class="suggestion-message">${PWI18n.suggestion(s.message)}</span>
-        <span class="suggestion-severity ${s.severity.toLowerCase()}">${severityLabel}</span>
+        <span class="suggestion-controls"><span class="suggestion-severity ${s.severity.toLowerCase()}">${severityLabel}</span>
+        <button type="button" class="dismiss-suggestion" aria-label="${t("suggestion.dismiss")}" title="${t("suggestion.dismiss")}" onclick="dismissSuggestion(${proposal.id})">×</button></span>
       </div>
       ${actionHTML}
     `;
     container.appendChild(card);
+  }
+}
+
+async function dismissSuggestion(id) {
+  try {
+    const response = await fetch("/api/suggestions/dismiss", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (!response.ok && response.status !== 404) throw new Error(await response.text());
+    await refreshSuggestions();
+  } catch (error) {
+    document.getElementById("error-message").textContent = t("dashboard.error", { error: error.message });
+    openModal("error-modal");
   }
 }
 
@@ -1376,7 +1399,7 @@ async function applySuggestion(token, actionLabel) {
   pendingApplyLabel = actionLabel;
   
   document.getElementById('confirm-message').textContent = t("dashboard.confirmApply", { action: PWI18n.suggestion(actionLabel) });
-  document.getElementById('confirm-command').textContent = `powerprofilesctl set power-saver`;
+  document.getElementById('confirm-command').textContent = suggestionCommands[token] || '';
   openModal('confirm-modal');
 }
 

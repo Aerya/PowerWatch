@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use crate::suggestions::{ApplyRequest, ApplyResponse, Proposal};
+use crate::suggestions::{ApplyRequest, ApplyResponse, DismissRequest, Proposal};
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::middleware;
@@ -770,6 +770,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tariffs-fr/series",get(tariff_fr_series))
         .route("/api/suggestions", get(suggestions_list))
         .route("/api/suggestions/apply", post(suggestions_apply))
+        .route("/api/suggestions/dismiss", post(suggestions_dismiss))
         .route("/api/processes/top", get(top_processes))
         .route("/api/auth/logout", post(crate::auth::logout))
         .route("/api/auth/settings", get(crate::auth::security_settings))
@@ -1124,6 +1125,17 @@ async fn suggestions_apply(
     }
 }
 
+async fn suggestions_dismiss(
+    State(state): State<AppState>,
+    Json(req): Json<DismissRequest>,
+) -> StatusCode {
+    if state.suggestions.dismiss(req.id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
 async fn top_processes() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     #[cfg(target_os = "linux")]
     {
@@ -1151,7 +1163,7 @@ async fn top_processes() -> Result<Json<serde_json::Value>, (StatusCode, String)
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("sh")
-            .args(&["-c", "ps -eo pid,pcpu,pmem,rss,comm -m | head -6"])
+            .args(&["-c", "ps -eo pid,pcpu,pmem,rss,comm -r | head -6"])
             .output();
 
         match output {
@@ -1695,6 +1707,70 @@ System Power Supply
     }
 
     #[tokio::test]
+    async fn dismissing_an_unknown_suggestion_is_not_found() {
+        let state = test_state_with(empty_snapshot());
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/suggestions/dismiss")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":99}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_suggestion_removes_it_from_the_list() {
+        let mut state = test_state_with(empty_snapshot());
+        state.suggestions = crate::suggestions::state_with_one_active_suggestion();
+        let app = build_router(state);
+
+        let list = |app: Router| async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/suggestions")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+
+        let before = list(app.clone()).await;
+        assert_eq!(before.as_array().unwrap().len(), 1);
+        let id = before[0]["id"].as_u64().unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/suggestions/dismiss")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"id":{id}}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let after = list(app).await;
+        assert!(after.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn suggestions_apply_without_token_is_bad_request() {
         let state = test_state_with(empty_snapshot());
         let app = build_router(state);
@@ -1870,6 +1946,24 @@ System Power Supply
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let api_token = body["token"].as_str().unwrap().to_string();
+
+        let mut suggestions_state = state.clone();
+        suggestions_state.suggestions = crate::suggestions::state_with_one_active_suggestion();
+        let id = suggestions_state.suggestions.list_with_tokens()[0].id;
+        let dismiss_body = format!(r#"{{"id":{id}}}"#);
+        for (request_cookie, request_csrf, bearer, expected) in [
+            (None, None, None, StatusCode::UNAUTHORIZED),
+            (Some(cookie.as_str()), None, None, StatusCode::FORBIDDEN),
+            (None, None, Some(api_token.as_str()), StatusCode::FORBIDDEN),
+            (Some(cookie.as_str()), Some(csrf.as_str()), None, StatusCode::NO_CONTENT),
+        ] {
+            let (status, _, _) = json_request(
+                build_router(suggestions_state.clone()), "POST", "/api/suggestions/dismiss",
+                &dismiss_body, request_cookie, request_csrf, bearer,
+            ).await;
+            assert_eq!(status, expected);
+        }
+        assert!(suggestions_state.suggestions.list_with_tokens().is_empty());
 
         let (status, _, _) = json_request(
             build_router(state.clone()),

@@ -71,15 +71,9 @@ fn log_for(sampler: &mut Sampler, storage: &Storage, log_duration: Duration) -> 
     while Instant::now() < deadline {
         let snapshot = sampler.sample_all();
 
-        for reading in snapshot.readings() {
-            if storage.insert_reading(reading).is_ok() {
-                recorded += 1;
-            }
-        }
-        if let Some(total) = snapshot.total() {
-            if storage.insert_reading(&total).is_ok() {
-                recorded += 1;
-            }
+        match storage.insert_snapshot(&snapshot) {
+            Ok(count) => recorded += count,
+            Err(error) => eprintln!("warning: history write failed: {error:?}"),
         }
 
         thread::sleep(Duration::from_secs(1));

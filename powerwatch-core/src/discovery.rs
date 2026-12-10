@@ -164,7 +164,8 @@ pub fn discover_linux_gpu_hwmon(hwmon_dir: &Path) -> Vec<LinuxGpuTarget> {
 }
 
 fn is_virtual_or_aggregate_device(name: &str) -> bool {
-    name.starts_with("loop")
+    name.starts_with("nbd")
+        || name.starts_with("loop")
         || name.starts_with("ram")
         || name.starts_with("sr")
         || name.starts_with("dm-")
@@ -360,6 +361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
 
+        write(base.join("nbd0/queue/rotational"), "0\n");
         write(base.join("loop0/queue/rotational"), "0\n");
         write(base.join("dm-0/queue/rotational"), "0\n");
         write(base.join("md0/queue/rotational"), "0\n");
